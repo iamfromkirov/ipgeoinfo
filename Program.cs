@@ -26,7 +26,7 @@ class MainForm : Form
 
     const int SeriesChecks = 3;                                   // проверок после смены сети
     static readonly TimeSpan SeriesDelay = TimeSpan.FromSeconds(5);   // пауза перед каждой
-    static readonly TimeSpan CheckInterval = TimeSpan.FromMinutes(10); // периодическая проверка
+    static readonly TimeSpan CheckInterval = TimeSpan.FromMinutes(1); // периодическая проверка
 
     static readonly string[] Fields = { "ip", "hostname", "city", "region", "country", "org" };
 
@@ -217,12 +217,31 @@ class MainForm : Form
                     await Task.Delay(1000);                 // дождаться окончания «пачки» событий
                     if (id != networkChangeId || exiting || IsDisposed) return;
 
+                    Notify("Сетевое подключение изменилось\n" + DescribeNetwork(), ToolTipIcon.Info);
                     await RunSeriesAsync(fromNetworkChange: true);
                 }
                 catch (Exception ex) { SetInfo("Ошибка: " + ex.Message, Color.Firebrick); }
             }));
         }
         catch (InvalidOperationException) { }               // форма уже закрыта
+    }
+
+    static string DescribeNetwork()
+    {
+        try
+        {
+            var names = NetworkInterface.GetAllNetworkInterfaces()
+                .Where(n => n.OperationalStatus == OperationalStatus.Up
+                         && n.NetworkInterfaceType != NetworkInterfaceType.Loopback)
+                .Select(n => n.Name)
+                .Take(4)
+                .ToList();
+            return names.Count > 0 ? "Активные: " + string.Join(", ", names) : "Активных подключений нет";
+        }
+        catch
+        {
+            return "";
+        }
     }
 
     // ---------- серия проверок после смены сети ----------
