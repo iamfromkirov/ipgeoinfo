@@ -217,31 +217,12 @@ class MainForm : Form
                     await Task.Delay(1000);                 // дождаться окончания «пачки» событий
                     if (id != networkChangeId || exiting || IsDisposed) return;
 
-                    Notify("Сетевое подключение изменилось\n" + DescribeNetwork(), ToolTipIcon.Info);
                     await RunSeriesAsync(fromNetworkChange: true);
                 }
                 catch (Exception ex) { SetInfo("Ошибка: " + ex.Message, Color.Firebrick); }
             }));
         }
         catch (InvalidOperationException) { }               // форма уже закрыта
-    }
-
-    static string DescribeNetwork()
-    {
-        try
-        {
-            var names = NetworkInterface.GetAllNetworkInterfaces()
-                .Where(n => n.OperationalStatus == OperationalStatus.Up
-                         && n.NetworkInterfaceType != NetworkInterfaceType.Loopback)
-                .Select(n => n.Name)
-                .Take(4)
-                .ToList();
-            return names.Count > 0 ? "Активные: " + string.Join(", ", names) : "Активных подключений нет";
-        }
-        catch
-        {
-            return "";
-        }
     }
 
     // ---------- серия проверок после смены сети ----------
@@ -285,28 +266,38 @@ class MainForm : Form
         string current = ips[^1];
         lastIp = current;
         var chain = Chain(ips);
+        string shown = string.Join(" → ", chain);
+        string verdict;                                   // для уведомления
+        ToolTipIcon icon = ToolTipIcon.Info;
+        bool notify = fromNetworkChange;
 
         if (ips.Count < 2)
         {
             SetState(IpState.Unknown,
                 $"IP: {current}\nответил 1 из {SeriesChecks}, стабильность не определена", Color.Gray);
+            verdict = "стабильность не определена";
         }
         else if (chain.Count == 1)
         {
             string note = ips.Count < SeriesChecks ? $" (ответов {ips.Count} из {SeriesChecks})" : "";
             SetState(IpState.Stable, $"IP стабильный\n{current}{note}", Color.Green);
-            if (fromNetworkChange) Notify($"IP стабильный: {current}", ToolTipIcon.Info);
+            verdict = "IP стабилен";
         }
         else
         {
-            string text = string.Join(" → ", chain);
-            SetState(IpState.Unstable, $"IP нестабилен\n{text}", Color.Red);
-            Notify($"IP нестабилен: {text}", ToolTipIcon.Warning);
+            SetState(IpState.Unstable, $"IP нестабилен\n{shown}", Color.Red);
+            verdict = "IP нестабилен";
+            icon = ToolTipIcon.Warning;
+            notify = true;
         }
 
-        // Подробности (город, провайдер) - один запрос после серии
+        // Подробности (страна, город, провайдер) - один запрос после серии
         bool detailsOk = await LoadDetailsAsync(current, token);
         if (token.IsCancellationRequested) return;
+
+        // Одно уведомление: IP, стабильность и страна (поле country из json)
+        if (notify)
+            Notify($"IP: {shown}\n{verdict}\nСтрана: {values["country"].Text}", icon);
 
         SetInfo("Проверено: " + DateTime.Now.ToLongTimeString() + (detailsOk ? "" : " (детали недоступны)"),
                 Color.Gray);
