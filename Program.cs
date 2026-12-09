@@ -16,16 +16,21 @@ static class Program
 
 enum IpState { Unknown, Stable, Unstable }
 
+// Что запустило серию проверок
+enum SeriesTrigger { Startup, NetworkChange, AddressChange }
+
 class MainForm : Form
 {
     // Лёгкий сервис только для проверки адреса (без суточного лимита).
     const string IpUrl = "https://api.ipify.org";
-    // Подробные данные (город, провайдер...). Публичный API ограничен 1000 запросов в сутки,
-    // поэтому используется только при запуске, по кнопке и при смене адреса.
+    // Подробные данные (страна, город, провайдер...). Публичный API ограничен 1000 запросов в сутки,
+    // поэтому он вызывается только в начале серии и по кнопке «Обновить».
     const string DetailsUrl = "https://ipinfo.io/json";
+    const string BrowserUserAgent =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
 
-    const int SeriesChecks = 3;                                   // проверок после смены сети
-    static readonly TimeSpan SeriesDelay = TimeSpan.FromSeconds(5);   // пауза перед каждой
+    const int SeriesChecks = 3;                                   // всего проверок в серии
+    static readonly TimeSpan SeriesDelay = TimeSpan.FromSeconds(5);   // пауза перед 2-й и 3-й
     static readonly TimeSpan CheckInterval = TimeSpan.FromMinutes(1); // периодическая проверка
 
     static readonly string[] Fields = { "ip", "hostname", "city", "region", "country", "org" };
@@ -39,6 +44,7 @@ class MainForm : Form
 
     IpState ipState = IpState.Unknown;
     string? lastIp;
+    string? lastCountry;
     string lastError = "";
     bool exiting;
     CancellationTokenSource? cts;
@@ -159,11 +165,7 @@ class MainForm : Form
         };
 
         // ----- запуск и реакция на смену сети -----
-        Shown += async (_, _) =>
-        {
-            await CheckOnceAsync(manual: true);                 // сразу заполнить таблицу
-            await RunSeriesAsync(fromNetworkChange: false);     // затем оценить стабильность
-        };
+        Shown += async (_, _) => await RunSeriesAsync(SeriesTrigger.Startup);
         NetworkChange.NetworkAddressChanged += OnNetworkChanged;
     }
 
@@ -192,6 +194,7 @@ class MainForm : Form
         tray.Dispose();
     }
 
+    // Всплывающее сообщение показывается всегда: и когда окно на экране, и когда оно в трее
     void Notify(string text, ToolTipIcon icon)
     {
         if (exiting) return;
@@ -217,8 +220,7 @@ class MainForm : Form
                     await Task.Delay(1000);                 // дождаться окончания «пачки» событий
                     if (id != networkChangeId || exiting || IsDisposed) return;
 
-                    Notify("Сетевое подключение изменилось\n" + DescribeNetwork(), ToolTipIcon.Info);
-                    await RunSeriesAsync(fromNetworkChange: true);
+                    await RunSeriesAsync(SeriesTrigger.NetworkChange);
                 }
                 catch (Exception ex) { SetInfo("Ошибка: " + ex.Message, Color.Firebrick); }
             }));
@@ -244,25 +246,59 @@ class MainForm : Form
         }
     }
 
-    // ---------- серия проверок после смены сети ----------
+    // ---------- серия проверок ----------
 
-    // 3 проверки с паузой 5 с перед каждой: все адреса одинаковые - стабильный, иначе нестабилен.
-    async Task RunSeriesAsync(bool fromNetworkChange)
+    // 1-й запрос: ipinfo.io (адрес + страна) -> уведомление о смене (адаптер, IP, страна).
+    // 2-й и 3-й: api.ipify.org с паузой 5 с -> сверка трёх адресов -> уведомление (IP, страна, результат).
+    async Task RunSeriesAsync(SeriesTrigger trigger)
     {
         minuteTimer.Stop();
         var token = StartOperation();
         refreshButton.Enabled = false;
 
-        if (fromNetworkChange)
+        if (trigger == SeriesTrigger.NetworkChange)
         {
             foreach (var label in values.Values) label.Text = "...";   // не показывать данные старого подключения
             SetState(IpState.Unknown, "Проверка стабильности IP...", Color.Gray);
         }
 
-        var ips = new List<string>();
-        string? error = null;
+        // --- 1-й запрос: ipinfo.io ---
+        SetInfo("Запрос данных...", Color.Gray);
+        var details = await RetryAsync<Dictionary<string, string>>(GetDetailsAsync, token, 2);
+        if (token.IsCancellationRequested) return;
 
-        for (int i = 1; i <= SeriesChecks; i++)
+        string? firstIp = details?["ip"];
+        if (details == null)                                   // ipinfo недоступен (лимит и т.п.) - хотя бы IP
+        {
+            firstIp = await RetryAsync<string>(GetIpAsync, token, 2);
+            if (token.IsCancellationRequested) return;
+        }
+
+        if (firstIp == null)
+        {
+            SetState(IpState.Unknown, "Нет связи - IP не определён", Color.Red);
+            SetInfo("Ошибка: " + lastError, Color.Firebrick);
+            if (trigger != SeriesTrigger.Startup) Notify("Нет связи: IP не определён", ToolTipIcon.Warning);
+            FinishOperation();
+            return;
+        }
+
+        if (details != null) ShowData(details); else ShowIpOnly(firstIp);
+        string country = details?["country"] ?? "N/A";
+        lastCountry = country;
+        lastIp = firstIp;
+
+        if (trigger != SeriesTrigger.Startup)
+        {
+            string header = trigger == SeriesTrigger.NetworkChange
+                ? "Сетевое подключение изменилось"
+                : "IP-адрес изменился";
+            Notify($"{header}\n{DescribeNetwork()}\nIP: {firstIp}\nСтрана: {country}", ToolTipIcon.Info);
+        }
+
+        // --- 2-й и 3-й запросы: api.ipify.org через 5 секунд ---
+        var ips = new List<string> { firstIp };
+        for (int i = 2; i <= SeriesChecks; i++)
         {
             SetInfo($"Проверка {i}/{SeriesChecks} через {SeriesDelay.TotalSeconds:0} с...", Color.Gray);
             try { await Task.Delay(SeriesDelay, token); }
@@ -270,25 +306,17 @@ class MainForm : Form
 
             try { ips.Add(await GetIpAsync(token)); }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
-            catch (Exception ex) { error = Describe(ex); }
+            catch (Exception) { }                                // нет ответа - просто не считаем
         }
 
-        if (ips.Count == 0)
-        {
-            SetState(IpState.Unknown, "Нет связи - IP не определён", Color.Red);
-            SetInfo("Ошибка: " + error, Color.Firebrick);
-            if (fromNetworkChange) Notify("Нет связи: IP не определён", ToolTipIcon.Warning);
-            FinishOperation();
-            return;
-        }
-
+        // --- сверка адресов ---
         string current = ips[^1];
         lastIp = current;
         var chain = Chain(ips);
         string shown = string.Join(" → ", chain);
-        string verdict;                                   // для уведомления
+        string verdict;
         ToolTipIcon icon = ToolTipIcon.Info;
-        bool notify = fromNetworkChange;
+        bool notify = trigger != SeriesTrigger.Startup;     // при запуске - только если нестабилен
 
         if (ips.Count < 2)
         {
@@ -310,15 +338,10 @@ class MainForm : Form
             notify = true;
         }
 
-        // Подробности (страна, город, провайдер) - один запрос после серии
-        bool detailsOk = await LoadDetailsAsync(current, token);
-        if (token.IsCancellationRequested) return;
-
-        // Одно уведомление: IP, стабильность и страна (поле country из json)
         if (notify)
-            Notify($"IP: {shown}\n{verdict}\nСтрана: {values["country"].Text}", icon);
+            Notify($"IP: {shown}\nСтрана: {country}\n{verdict}", icon);
 
-        SetInfo("Проверено: " + DateTime.Now.ToLongTimeString() + (detailsOk ? "" : " (детали недоступны)"),
+        SetInfo("Проверено: " + DateTime.Now.ToLongTimeString() + (details == null ? " (детали недоступны)" : ""),
                 Color.Gray);
         FinishOperation();
     }
@@ -329,30 +352,47 @@ class MainForm : Form
         if (!exiting) minuteTimer.Start();
     }
 
-    // ---------- одиночная проверка (кнопка / раз в минуту) ----------
+    // ---------- одиночная проверка ----------
 
     async Task CheckOnceAsync(bool manual)
     {
         var token = StartOperation();
         SetInfo("Загрузка...", Color.Gray);
 
-        string? ip;
-        Dictionary<string, string>? details = null;
-
-        if (manual)
+        if (!manual)
         {
-            details = await RetryAsync<Dictionary<string, string>>(GetDetailsAsync, token, 3);
+            // Раз в минуту: только ipify. Адрес не изменился - ничего не показываем (только строка статуса в окне).
+            string? current = await RetryAsync<string>(GetIpAsync, token, 2);
             if (token.IsCancellationRequested) return;
-            ip = details?["ip"];
-            if (details == null)                              // ipinfo недоступен - хотя бы узнать IP
-                ip = await RetryAsync<string>(GetIpAsync, token, 2);
+
+            if (current == null)
+            {
+                SetState(IpState.Unknown, "Нет связи - IP не определён", Color.Red);
+                SetInfo("Ошибка: " + lastError, Color.Firebrick);
+                return;
+            }
+
+            if (lastIp != null && current == lastIp)
+            {
+                SetState(IpState.Stable, $"IP стабильный\n{current}", Color.Green);
+                SetInfo("Проверено: " + DateTime.Now.ToLongTimeString(), Color.Gray);
+                return;
+            }
+
+            await RunSeriesAsync(SeriesTrigger.AddressChange);    // адрес изменился: ipinfo + ещё 2 проверки
+            return;
         }
-        else
+
+        // Кнопка «Обновить»: полные данные
+        var details = await RetryAsync<Dictionary<string, string>>(GetDetailsAsync, token, 3);
+        if (token.IsCancellationRequested) return;
+
+        string? ip = details?["ip"];
+        if (details == null)                                      // ipinfo недоступен - хотя бы узнать IP
         {
             ip = await RetryAsync<string>(GetIpAsync, token, 2);
+            if (token.IsCancellationRequested) return;
         }
-
-        if (token.IsCancellationRequested) return;
 
         if (ip == null)
         {
@@ -361,30 +401,22 @@ class MainForm : Form
             return;
         }
 
-        bool changed = ip != lastIp;
-        EvaluateIp(ip);
-
-        bool detailsOk = true;
         if (details != null)
         {
+            lastCountry = details["country"];
             ShowData(details);
         }
-        else if (manual)
+        else
         {
             ShowIpOnly(ip);
-            detailsOk = false;
         }
-        else if (changed)
-        {
-            detailsOk = await LoadDetailsAsync(ip, token);    // адрес сменился - обновить таблицу
-            if (token.IsCancellationRequested) return;
-        }
+        EvaluateIp(ip);
 
-        SetInfo("Проверено: " + DateTime.Now.ToLongTimeString() + (detailsOk ? "" : " (детали недоступны)"),
+        SetInfo("Проверено: " + DateTime.Now.ToLongTimeString() + (details == null ? " (детали недоступны)" : ""),
                 Color.Gray);
     }
 
-    // Сравнивает адрес с предыдущей проверкой: тот же - стабильный, другой - нестабилен.
+    // Сравнивает адрес с предыдущей проверкой (ручное обновление): тот же - стабильный, другой - нестабилен.
     void EvaluateIp(string ip)
     {
         string? oldIp = lastIp;
@@ -409,10 +441,17 @@ class MainForm : Form
 
     // ---------- сеть ----------
 
-    static HttpClient CreateClient() =>
+    static HttpClient CreateClient(bool browserUserAgent = false)
+    {
         // Новый клиент на каждый запрос: нет старых соединений после смены VPN
-        new(new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromSeconds(5) })
-        { Timeout = TimeSpan.FromSeconds(8) };
+        var http = new HttpClient(new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromSeconds(5) })
+        {
+            Timeout = TimeSpan.FromSeconds(8)
+        };
+        if (browserUserAgent)
+            http.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", BrowserUserAgent);
+        return http;
+    }
 
     static async Task<string> GetIpAsync(CancellationToken token)
     {
@@ -425,7 +464,7 @@ class MainForm : Form
 
     static async Task<Dictionary<string, string>> GetDetailsAsync(CancellationToken token)
     {
-        using var http = CreateClient();
+        using var http = CreateClient(browserUserAgent: true);
         string json = await http.GetStringAsync(DetailsUrl, token);
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
@@ -466,21 +505,6 @@ class MainForm : Form
             }
         }
         return null;
-    }
-
-    async Task<bool> LoadDetailsAsync(string fallbackIp, CancellationToken token)
-    {
-        var details = await RetryAsync<Dictionary<string, string>>(GetDetailsAsync, token, 2);
-        if (token.IsCancellationRequested) return true;
-
-        if (details != null)
-        {
-            ShowData(details);
-            return true;
-        }
-
-        ShowIpOnly(fallbackIp);          // ipinfo недоступен (например, лимит) - показать хотя бы IP
-        return false;
     }
 
     static string Describe(Exception ex) => ex switch
@@ -540,7 +564,9 @@ class MainForm : Form
             IpState.Unstable => "нестабилен",
             _ => "проверка"
         };
-        string tip = $"IP Info: {lastIp ?? "-"} ({word})";
+        // Подсказка у значка: IP, страна, (статус)
+        string country = string.IsNullOrEmpty(lastCountry) ? "" : " " + lastCountry;
+        string tip = $"IP Info: {lastIp ?? "-"}{country} ({word})";
         tray.Text = tip.Length <= 63 ? tip : tip[..63];        // у подсказки значка лимит 63 символа
     }
 }
