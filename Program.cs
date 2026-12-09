@@ -1,3 +1,4 @@
+using System.Net.Http.Headers;
 using System.Net.NetworkInformation;
 using System.Text.Json;
 
@@ -16,15 +17,27 @@ static class Program
 class MainForm : Form
 {
     static readonly string[] Fields = { "ip", "hostname", "city", "region", "country", "org" };
-
     static readonly Color Bg     = Color.FromArgb(24, 26, 32);
     static readonly Color Accent = Color.FromArgb(86, 156, 255);
     static readonly Color Muted  = Color.FromArgb(140, 148, 165);
+    static readonly Color Ok     = Color.FromArgb(106, 200, 140);
+    static readonly Color Err    = Color.FromArgb(235, 110, 110);
+
+    const int ChecksPerSeries = 5;                                        // 5 проверок в серии
+    static readonly TimeSpan CheckInterval  = TimeSpan.FromSeconds(3);    // между проверками
+    static readonly TimeSpan SeriesInterval = TimeSpan.FromMinutes(1);    // между сериями
+    static readonly TimeSpan NetDebounce    = TimeSpan.FromSeconds(2);    // антидребезг сети
+
+    static readonly HttpClient Http = new(new SocketsHttpHandler
+    {
+        ConnectTimeout = TimeSpan.FromSeconds(5),
+        PooledConnectionLifetime = TimeSpan.FromSeconds(15) // чтобы не держать старое соединение после смены сети
+    })
+    { Timeout = TimeSpan.FromSeconds(8) };
 
     readonly Dictionary<string, Label> values = new();
     readonly Button refreshButton = new();
     readonly Label status = new();
-
     CancellationTokenSource? cts;
     int networkChangeId;
 
@@ -86,7 +99,7 @@ class MainForm : Form
         refreshButton.ForeColor = Color.White;
         refreshButton.Font = bold;
         refreshButton.Cursor = Cursors.Hand;
-        refreshButton.Click += async (_, _) => await LoadInfoAsync();
+        refreshButton.Click += (_, _) => RestartMonitoring();
 
         status.Location = new Point(146, 238);
         status.AutoSize = true;
@@ -97,8 +110,7 @@ class MainForm : Form
         Controls.Add(refreshButton);
         Controls.Add(status);
 
-        Shown += async (_, _) => await LoadInfoAsync();
-
+        Shown += (_, _) => RestartMonitoring();
         NetworkChange.NetworkAddressChanged += OnNetworkChanged;
         FormClosed += (_, _) =>
         {
@@ -113,58 +125,92 @@ class MainForm : Form
         BeginInvoke(new Action(async () =>
         {
             int id = ++networkChangeId;
-            await Task.Delay(2000);
+            try { await Task.Delay(NetDebounce); } catch { return; }
             if (id == networkChangeId && !IsDisposed)
-                await LoadInfoAsync();
+                RestartMonitoring();   // смена сети -> новая серия из 5 проверок
         }));
     }
 
-    async Task LoadInfoAsync()
+    void RestartMonitoring()
     {
         cts?.Cancel();
         cts = new CancellationTokenSource();
-        var token = cts.Token;
+        _ = MonitorLoopAsync(cts.Token);
+    }
 
-        status.ForeColor = Muted;
-        status.Text = "Загрузка...";
-
-        for (int attempt = 1; attempt <= 3; attempt++)
+    async Task MonitorLoopAsync(CancellationToken token)
+    {
+        try
         {
-            try
+            while (!token.IsCancellationRequested)
             {
-                using var http = new HttpClient(new SocketsHttpHandler
-                { ConnectTimeout = TimeSpan.FromSeconds(5) })
-                { Timeout = TimeSpan.FromSeconds(8) };
-
-                string json = await http.GetStringAsync("https://ipinfo.io/json", token);
-                using var doc = JsonDocument.Parse(json);
-                var root = doc.RootElement;
-
-                foreach (var field in Fields)
-                {
-                    string text = "N/A";
-                    if (root.TryGetProperty(field, out var el) && el.ValueKind == JsonValueKind.String)
-                        text = el.GetString() ?? "N/A";
-                    values[field].Text = text;
-                }
-
-                status.ForeColor = Color.FromArgb(106, 200, 140);
-                status.Text = "Обновлено: " + DateTime.Now.ToLongTimeString();
-                return;
-            }
-            catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
-            catch (Exception ex)
-            {
-                if (attempt == 3)
-                {
-                    status.ForeColor = Color.FromArgb(235, 110, 110);
-                    status.Text = "Ошибка: " + ex.Message;
-                    return;
-                }
-                status.Text = $"Повтор ({attempt}/3)...";
-                try { await Task.Delay(1500, token); }
-                catch (OperationCanceledException) { return; }
+                await RunSeriesAsync(token);
+                await Task.Delay(SeriesInterval, token); // далее — каждую минуту
             }
         }
+        catch (OperationCanceledException) { }
+    }
+
+    async Task RunSeriesAsync(CancellationToken token)
+    {
+        var ips = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int success = 0;
+        string? lastError = null;
+
+        for (int i = 1; i <= ChecksPerSeries; i++)
+        {
+            token.ThrowIfCancellationRequested();
+            status.ForeColor = Muted;
+            status.Text = $"Проверка {i}/{ChecksPerSeries}...";
+
+            try
+            {
+                var data = await GetInfoAsync(token);
+                foreach (var f in Fields) values[f].Text = data[f];
+                if (data["ip"] != "N/A") ips.Add(data["ip"]);
+                success++;
+                lastError = null;
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+            catch (Exception ex) { lastError = ex.Message; }
+
+            if (i < ChecksPerSeries)
+                await Task.Delay(CheckInterval, token);
+        }
+
+        if (success == 0)
+        {
+            status.ForeColor = Err;
+            status.Text = "Ошибка: " + lastError;
+            return;
+        }
+
+        if (ips.Count > 1)
+        {
+            status.ForeColor = Err;
+            status.Text = "IP нестабилен";
+        }
+        else
+        {
+            status.ForeColor = Ok;
+            status.Text = "IP стабильный";
+        }
+    }
+
+    static async Task<Dictionary<string, string>> GetInfoAsync(CancellationToken token)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Get, "https://ipinfo.io/json");
+        req.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true };
+        using var resp = await Http.SendAsync(req, token);
+        resp.EnsureSuccessStatusCode();
+        string json = await resp.Content.ReadAsStringAsync(token);
+
+        using var doc = JsonDocument.Parse(json);
+        var result = new Dictionary<string, string>();
+        foreach (var f in Fields)
+            result[f] = doc.RootElement.TryGetProperty(f, out var el) && el.ValueKind == JsonValueKind.String
+                ? el.GetString() ?? "N/A"
+                : "N/A";
+        return result;
     }
 }
