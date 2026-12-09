@@ -1,4 +1,4 @@
-using System.Net.Http.Headers;
+using System.Net;
 using System.Net.NetworkInformation;
 using System.Text.Json;
 
@@ -14,203 +14,523 @@ static class Program
     }
 }
 
+enum IpState { Unknown, Stable, Unstable }
+
 class MainForm : Form
 {
+    // Лёгкий сервис только для проверки адреса (без суточного лимита).
+    const string IpUrl = "https://api.ipify.org";
+    // Подробные данные (город, провайдер...). Публичный API ограничен 1000 запросов в сутки,
+    // поэтому используется только при запуске, по кнопке и при смене адреса.
+    const string DetailsUrl = "https://ipinfo.io/json";
+
+    const int SeriesChecks = 3;                                   // проверок после смены сети
+    static readonly TimeSpan SeriesDelay = TimeSpan.FromSeconds(5);   // пауза перед каждой
+    static readonly TimeSpan CheckInterval = TimeSpan.FromMinutes(10); // периодическая проверка
+
     static readonly string[] Fields = { "ip", "hostname", "city", "region", "country", "org" };
-    static readonly Color Bg     = Color.FromArgb(24, 26, 32);
-    static readonly Color Accent = Color.FromArgb(86, 156, 255);
-    static readonly Color Muted  = Color.FromArgb(140, 148, 165);
-    static readonly Color Ok     = Color.FromArgb(106, 200, 140);
-    static readonly Color Err    = Color.FromArgb(235, 110, 110);
-
-    const int ChecksPerSeries = 5;                                        // 5 проверок в серии
-    static readonly TimeSpan CheckInterval  = TimeSpan.FromSeconds(3);    // между проверками
-    static readonly TimeSpan SeriesInterval = TimeSpan.FromMinutes(1);    // между сериями
-    static readonly TimeSpan NetDebounce    = TimeSpan.FromSeconds(2);    // антидребезг сети
-
-    static readonly HttpClient Http = new(new SocketsHttpHandler
-    {
-        ConnectTimeout = TimeSpan.FromSeconds(5),
-        PooledConnectionLifetime = TimeSpan.FromSeconds(15) // чтобы не держать старое соединение после смены сети
-    })
-    { Timeout = TimeSpan.FromSeconds(8) };
 
     readonly Dictionary<string, Label> values = new();
     readonly Button refreshButton = new();
-    readonly Label status = new();
+    readonly Label status = new();        // справа от кнопки: время проверки, ошибки
+    readonly Label stateLabel = new();    // «IP стабильный» / «IP нестабилен»
+    readonly NotifyIcon tray = new();
+    readonly System.Windows.Forms.Timer minuteTimer = new();
+
+    IpState ipState = IpState.Unknown;
+    string? lastIp;
+    string lastError = "";
+    bool exiting;
     CancellationTokenSource? cts;
     int networkChangeId;
 
     public MainForm()
     {
         Text = "IP Info";
-        Icon = Icon.ExtractAssociatedIcon(Environment.ProcessPath!);
-        ClientSize = new Size(360, 290);
-        FormBorderStyle = FormBorderStyle.FixedSingle;
+        var appIcon = Icon.ExtractAssociatedIcon(Environment.ProcessPath!);
+        Icon = appIcon;
+        ClientSize = new Size(350, 315);
+        FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
+        ShowInTaskbar = false;                   // значка на панели задач нет, только трей
         StartPosition = FormStartPosition.CenterScreen;
-        BackColor = Bg;
-        ForeColor = Color.White;
-        Font = new Font("Segoe UI", 10);
-        TopMost = true;
 
         var table = new TableLayoutPanel
         {
-            Location = new Point(14, 14),
-            Size = new Size(332, 204),
+            Location = new Point(10, 10),
+            Size = new Size(330, 190),
             ColumnCount = 2,
-            RowCount = Fields.Length,
-            BackColor = Color.Transparent
+            RowCount = Fields.Length
         };
-        table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 100));
+        table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 90));
         table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
-        var bold = new Font("Segoe UI", 10, FontStyle.Bold);
-        var mono = new Font("Consolas", 10, FontStyle.Bold);
+        var boldFont = new Font("Arial", 10, FontStyle.Bold);
+        var normalFont = new Font("Arial", 10);
 
         for (int i = 0; i < Fields.Length; i++)
         {
-            table.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
-            table.Controls.Add(new Label
+            table.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+
+            var name = new Label
             {
                 Text = char.ToUpper(Fields[i][0]) + Fields[i][1..] + ":",
-                Font = bold, ForeColor = Muted, AutoSize = true, Margin = new Padding(3, 6, 3, 6)
-            }, 0, i);
-
+                Font = boldFont,
+                AutoSize = true,
+                Margin = new Padding(3, 5, 3, 5)
+            };
             var value = new Label
             {
                 Text = "...",
-                Font = Fields[i] == "ip" ? mono : new Font("Segoe UI", 10),
-                ForeColor = Fields[i] == "ip" ? Accent : Color.White,
+                Font = normalFont,
                 AutoSize = true,
-                MaximumSize = new Size(225, 0),
-                Margin = new Padding(3, 6, 3, 6)
+                MaximumSize = new Size(220, 0),
+                Margin = new Padding(3, 5, 3, 5)
             };
             values[Fields[i]] = value;
+            table.Controls.Add(name, 0, i);
             table.Controls.Add(value, 1, i);
         }
 
         refreshButton.Text = "Обновить";
-        refreshButton.Location = new Point(14, 230);
-        refreshButton.Size = new Size(120, 32);
-        refreshButton.FlatStyle = FlatStyle.Flat;
-        refreshButton.FlatAppearance.BorderSize = 0;
-        refreshButton.BackColor = Accent;
-        refreshButton.ForeColor = Color.White;
-        refreshButton.Font = bold;
-        refreshButton.Cursor = Cursors.Hand;
-        refreshButton.Click += (_, _) => RestartMonitoring();
+        refreshButton.Location = new Point(10, 210);
+        refreshButton.Size = new Size(110, 30);
+        refreshButton.Click += async (_, _) => await CheckOnceAsync(manual: true);
 
-        status.Location = new Point(146, 238);
+        status.Location = new Point(130, 217);
         status.AutoSize = true;
-        status.ForeColor = Muted;
-        status.Font = new Font("Segoe UI", 9);
+        status.MaximumSize = new Size(210, 0);
+        status.ForeColor = Color.Gray;
+
+        stateLabel.Location = new Point(10, 255);
+        stateLabel.AutoSize = true;
+        stateLabel.MaximumSize = new Size(330, 0);
+        stateLabel.Font = new Font("Arial", 9, FontStyle.Bold);
+        stateLabel.ForeColor = Color.Gray;
+        stateLabel.Text = "Проверка IP...";
 
         Controls.Add(table);
         Controls.Add(refreshButton);
         Controls.Add(status);
+        Controls.Add(stateLabel);
 
-        Shown += (_, _) => RestartMonitoring();
-        NetworkChange.NetworkAddressChanged += OnNetworkChanged;
-        FormClosed += (_, _) =>
+        // ----- значок в трее -----
+        var menu = new ContextMenuStrip();
+        menu.Items.Add("Показать окно", null, (_, _) => ShowWindow());
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Выход", null, (_, _) => ExitApp());
+
+        tray.Icon = appIcon ?? SystemIcons.Application;
+        tray.Text = "IP Info";
+        tray.ContextMenuStrip = menu;                       // правый клик: меню с пунктом «Выход»
+        tray.Visible = true;
+        tray.MouseClick += (_, e) =>
         {
-            NetworkChange.NetworkAddressChanged -= OnNetworkChanged;
-            cts?.Cancel();
+            if (e.Button == MouseButtons.Left) ShowWindow();    // левый клик: показать окно
         };
+        tray.BalloonTipClicked += (_, _) => ShowWindow();
+
+        // Свернуть = спрятать в трей; крестик тоже прячет в трей (выход только через меню)
+        Resize += (_, _) =>
+        {
+            if (WindowState == FormWindowState.Minimized)
+            {
+                Hide();
+                WindowState = FormWindowState.Normal;
+            }
+        };
+        FormClosing += (_, e) =>
+        {
+            if (!exiting && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                Hide();
+            }
+        };
+        FormClosed += (_, _) => Cleanup();
+
+        // ----- проверка раз в минуту -----
+        minuteTimer.Interval = (int)CheckInterval.TotalMilliseconds;
+        minuteTimer.Tick += async (_, _) =>
+        {
+            if (exiting) return;
+            try { await CheckOnceAsync(manual: false); }
+            catch (Exception ex) { SetInfo("Ошибка: " + ex.Message, Color.Firebrick); }
+        };
+
+        // ----- запуск и реакция на смену сети -----
+        Shown += async (_, _) =>
+        {
+            await CheckOnceAsync(manual: true);                 // сразу заполнить таблицу
+            await RunSeriesAsync(fromNetworkChange: false);     // затем оценить стабильность
+        };
+        NetworkChange.NetworkAddressChanged += OnNetworkChanged;
     }
+
+    // ---------- окно и выход ----------
+
+    void ShowWindow()
+    {
+        Show();
+        if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+        Activate();
+    }
+
+    void ExitApp()
+    {
+        exiting = true;
+        Cleanup();
+        Application.Exit();
+    }
+
+    void Cleanup()
+    {
+        NetworkChange.NetworkAddressChanged -= OnNetworkChanged;
+        minuteTimer.Stop();
+        cts?.Cancel();
+        tray.Visible = false;       // иначе значок «призраком» остаётся в трее до наведения мыши
+        tray.Dispose();
+    }
+
+    void Notify(string text, ToolTipIcon icon)
+    {
+        if (exiting) return;
+        tray.BalloonTipTitle = "IP Info";
+        tray.BalloonTipText = text;
+        tray.BalloonTipIcon = icon;
+        tray.ShowBalloonTip(5000);
+    }
+
+    // ---------- смена сети ----------
 
     void OnNetworkChanged(object? sender, EventArgs e)
     {
-        if (!IsHandleCreated || IsDisposed) return;
-        BeginInvoke(new Action(async () =>
+        // Событие приходит из фонового потока и часто повторяется пачкой
+        if (exiting || !IsHandleCreated || IsDisposed) return;
+        try
         {
-            int id = ++networkChangeId;
-            try { await Task.Delay(NetDebounce); } catch { return; }
-            if (id == networkChangeId && !IsDisposed)
-                RestartMonitoring();   // смена сети -> новая серия из 5 проверок
-        }));
+            BeginInvoke(new Action(async () =>
+            {
+                try
+                {
+                    int id = ++networkChangeId;
+                    await Task.Delay(1000);                 // дождаться окончания «пачки» событий
+                    if (id != networkChangeId || exiting || IsDisposed) return;
+
+                    Notify("Сетевое подключение изменилось\n" + DescribeNetwork(), ToolTipIcon.Info);
+                    await RunSeriesAsync(fromNetworkChange: true);
+                }
+                catch (Exception ex) { SetInfo("Ошибка: " + ex.Message, Color.Firebrick); }
+            }));
+        }
+        catch (InvalidOperationException) { }               // форма уже закрыта
     }
 
-    void RestartMonitoring()
-    {
-        cts?.Cancel();
-        cts = new CancellationTokenSource();
-        _ = MonitorLoopAsync(cts.Token);
-    }
-
-    async Task MonitorLoopAsync(CancellationToken token)
+    static string DescribeNetwork()
     {
         try
         {
-            while (!token.IsCancellationRequested)
-            {
-                await RunSeriesAsync(token);
-                await Task.Delay(SeriesInterval, token); // далее — каждую минуту
-            }
+            var names = NetworkInterface.GetAllNetworkInterfaces()
+                .Where(n => n.OperationalStatus == OperationalStatus.Up
+                         && n.NetworkInterfaceType != NetworkInterfaceType.Loopback)
+                .Select(n => n.Name)
+                .Take(4)
+                .ToList();
+            return names.Count > 0 ? "Активные: " + string.Join(", ", names) : "Активных подключений нет";
         }
-        catch (OperationCanceledException) { }
+        catch
+        {
+            return "";
+        }
     }
 
-    async Task RunSeriesAsync(CancellationToken token)
+    // ---------- серия проверок после смены сети ----------
+
+    // 3 проверки с паузой 5 с перед каждой: все адреса одинаковые - стабильный, иначе нестабилен.
+    async Task RunSeriesAsync(bool fromNetworkChange)
     {
-        var ips = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        int success = 0;
-        string? lastError = null;
+        minuteTimer.Stop();
+        var token = StartOperation();
+        refreshButton.Enabled = false;
 
-        for (int i = 1; i <= ChecksPerSeries; i++)
+        if (fromNetworkChange)
         {
-            token.ThrowIfCancellationRequested();
-            status.ForeColor = Muted;
-            status.Text = $"Проверка {i}/{ChecksPerSeries}...";
-
-            try
-            {
-                var data = await GetInfoAsync(token);
-                foreach (var f in Fields) values[f].Text = data[f];
-                if (data["ip"] != "N/A") ips.Add(data["ip"]);
-                success++;
-                lastError = null;
-            }
-            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
-            catch (Exception ex) { lastError = ex.Message; }
-
-            if (i < ChecksPerSeries)
-                await Task.Delay(CheckInterval, token);
+            foreach (var label in values.Values) label.Text = "...";   // не показывать данные старого подключения
+            SetState(IpState.Unknown, "Проверка стабильности IP...", Color.Gray);
         }
 
-        if (success == 0)
+        var ips = new List<string>();
+        string? error = null;
+
+        for (int i = 1; i <= SeriesChecks; i++)
         {
-            status.ForeColor = Err;
-            status.Text = "Ошибка: " + lastError;
+            SetInfo($"Проверка {i}/{SeriesChecks} через {SeriesDelay.TotalSeconds:0} с...", Color.Gray);
+            try { await Task.Delay(SeriesDelay, token); }
+            catch (OperationCanceledException) { return; }       // запущена более новая операция
+
+            try { ips.Add(await GetIpAsync(token)); }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
+            catch (Exception ex) { error = Describe(ex); }
+        }
+
+        if (ips.Count == 0)
+        {
+            SetState(IpState.Unknown, "Нет связи - IP не определён", Color.Red);
+            SetInfo("Ошибка: " + error, Color.Firebrick);
+            if (fromNetworkChange) Notify("Нет связи: IP не определён", ToolTipIcon.Warning);
+            FinishOperation();
             return;
         }
 
-        if (ips.Count > 1)
+        string current = ips[^1];
+        lastIp = current;
+        var chain = Chain(ips);
+
+        if (ips.Count < 2)
         {
-            status.ForeColor = Err;
-            status.Text = "IP нестабилен";
+            SetState(IpState.Unknown,
+                $"IP: {current}\nответил 1 из {SeriesChecks}, стабильность не определена", Color.Gray);
+        }
+        else if (chain.Count == 1)
+        {
+            string note = ips.Count < SeriesChecks ? $" (ответов {ips.Count} из {SeriesChecks})" : "";
+            SetState(IpState.Stable, $"IP стабильный\n{current}{note}", Color.Green);
+            if (fromNetworkChange) Notify($"IP стабильный: {current}", ToolTipIcon.Info);
         }
         else
         {
-            status.ForeColor = Ok;
-            status.Text = "IP стабильный";
+            string text = string.Join(" → ", chain);
+            SetState(IpState.Unstable, $"IP нестабилен\n{text}", Color.Red);
+            Notify($"IP нестабилен: {text}", ToolTipIcon.Warning);
+        }
+
+        // Подробности (город, провайдер) - один запрос после серии
+        bool detailsOk = await LoadDetailsAsync(current, token);
+        if (token.IsCancellationRequested) return;
+
+        SetInfo("Проверено: " + DateTime.Now.ToLongTimeString() + (detailsOk ? "" : " (детали недоступны)"),
+                Color.Gray);
+        FinishOperation();
+    }
+
+    void FinishOperation()
+    {
+        refreshButton.Enabled = true;
+        if (!exiting) minuteTimer.Start();
+    }
+
+    // ---------- одиночная проверка (кнопка / раз в минуту) ----------
+
+    async Task CheckOnceAsync(bool manual)
+    {
+        var token = StartOperation();
+        SetInfo("Загрузка...", Color.Gray);
+
+        string? ip;
+        Dictionary<string, string>? details = null;
+
+        if (manual)
+        {
+            details = await RetryAsync<Dictionary<string, string>>(GetDetailsAsync, token, 3);
+            if (token.IsCancellationRequested) return;
+            ip = details?["ip"];
+            if (details == null)                              // ipinfo недоступен - хотя бы узнать IP
+                ip = await RetryAsync<string>(GetIpAsync, token, 2);
+        }
+        else
+        {
+            ip = await RetryAsync<string>(GetIpAsync, token, 2);
+        }
+
+        if (token.IsCancellationRequested) return;
+
+        if (ip == null)
+        {
+            SetState(IpState.Unknown, "Нет связи - IP не определён", Color.Red);
+            SetInfo("Ошибка: " + lastError, Color.Firebrick);
+            return;
+        }
+
+        bool changed = ip != lastIp;
+        EvaluateIp(ip);
+
+        bool detailsOk = true;
+        if (details != null)
+        {
+            ShowData(details);
+        }
+        else if (manual)
+        {
+            ShowIpOnly(ip);
+            detailsOk = false;
+        }
+        else if (changed)
+        {
+            detailsOk = await LoadDetailsAsync(ip, token);    // адрес сменился - обновить таблицу
+            if (token.IsCancellationRequested) return;
+        }
+
+        SetInfo("Проверено: " + DateTime.Now.ToLongTimeString() + (detailsOk ? "" : " (детали недоступны)"),
+                Color.Gray);
+    }
+
+    // Сравнивает адрес с предыдущей проверкой: тот же - стабильный, другой - нестабилен.
+    void EvaluateIp(string ip)
+    {
+        string? oldIp = lastIp;
+        IpState oldState = ipState;
+        lastIp = ip;
+
+        if (oldIp == null)
+        {
+            SetState(IpState.Unknown, $"IP: {ip}\nстабильность проверяется", Color.Gray);
+        }
+        else if (ip == oldIp)
+        {
+            SetState(IpState.Stable, $"IP стабильный\n{ip}", Color.Green);
+            if (oldState == IpState.Unstable) Notify($"IP снова стабильный: {ip}", ToolTipIcon.Info);
+        }
+        else
+        {
+            SetState(IpState.Unstable, $"IP нестабилен\n{oldIp} → {ip}", Color.Red);
+            if (oldState != IpState.Unstable) Notify($"IP нестабилен: {oldIp} → {ip}", ToolTipIcon.Warning);
         }
     }
 
-    static async Task<Dictionary<string, string>> GetInfoAsync(CancellationToken token)
-    {
-        using var req = new HttpRequestMessage(HttpMethod.Get, "https://ipinfo.io/json");
-        req.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true };
-        using var resp = await Http.SendAsync(req, token);
-        resp.EnsureSuccessStatusCode();
-        string json = await resp.Content.ReadAsStringAsync(token);
+    // ---------- сеть ----------
 
+    static HttpClient CreateClient() =>
+        // Новый клиент на каждый запрос: нет старых соединений после смены VPN
+        new(new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromSeconds(5) })
+        { Timeout = TimeSpan.FromSeconds(8) };
+
+    static async Task<string> GetIpAsync(CancellationToken token)
+    {
+        using var http = CreateClient();
+        string text = (await http.GetStringAsync(IpUrl, token)).Trim();
+        if (!IPAddress.TryParse(text, out _))
+            throw new FormatException("ответ не похож на IP-адрес");
+        return text;
+    }
+
+    static async Task<Dictionary<string, string>> GetDetailsAsync(CancellationToken token)
+    {
+        using var http = CreateClient();
+        string json = await http.GetStringAsync(DetailsUrl, token);
         using var doc = JsonDocument.Parse(json);
-        var result = new Dictionary<string, string>();
-        foreach (var f in Fields)
-            result[f] = doc.RootElement.TryGetProperty(f, out var el) && el.ValueKind == JsonValueKind.String
-                ? el.GetString() ?? "N/A"
-                : "N/A";
+        var root = doc.RootElement;
+
+        var data = new Dictionary<string, string>();
+        foreach (var field in Fields)
+        {
+            string text = "N/A";
+            if (root.TryGetProperty(field, out var el) && el.ValueKind == JsonValueKind.String)
+                text = el.GetString() ?? "N/A";
+            data[field] = text;
+        }
+        return data;
+    }
+
+    // До N попыток; null - если не удалось или операцию отменили (смотрите token)
+    async Task<T?> RetryAsync<T>(Func<CancellationToken, Task<T>> action, CancellationToken token, int attempts)
+        where T : class
+    {
+        for (int attempt = 1; attempt <= attempts; attempt++)
+        {
+            try
+            {
+                return await action(token);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                return null;
+            }
+            catch (Exception ex)
+            {
+                lastError = Describe(ex);
+                if (attempt == attempts) return null;
+
+                SetInfo($"Повтор ({attempt}/{attempts})...", Color.Gray);
+                try { await Task.Delay(1500, token); }
+                catch (OperationCanceledException) { return null; }
+            }
+        }
+        return null;
+    }
+
+    async Task<bool> LoadDetailsAsync(string fallbackIp, CancellationToken token)
+    {
+        var details = await RetryAsync<Dictionary<string, string>>(GetDetailsAsync, token, 2);
+        if (token.IsCancellationRequested) return true;
+
+        if (details != null)
+        {
+            ShowData(details);
+            return true;
+        }
+
+        ShowIpOnly(fallbackIp);          // ipinfo недоступен (например, лимит) - показать хотя бы IP
+        return false;
+    }
+
+    static string Describe(Exception ex) => ex switch
+    {
+        TaskCanceledException => "превышено время ожидания",
+        HttpRequestException { StatusCode: HttpStatusCode.TooManyRequests } => "превышен лимит запросов (HTTP 429)",
+        HttpRequestException { StatusCode: not null } h => $"HTTP {(int)h.StatusCode!.Value}",
+        HttpRequestException h => h.InnerException?.Message ?? h.Message,
+        _ => ex.Message
+    };
+
+    // ---------- вспомогательное ----------
+
+    CancellationToken StartOperation()
+    {
+        cts?.Cancel();                    // новая операция отменяет предыдущую незавершённую
+        cts = new CancellationTokenSource();
+        return cts.Token;
+    }
+
+    static List<string> Chain(List<string> ips)
+    {
+        // Подряд идущие одинаковые адреса схлопываются: a, a, b -> a → b
+        var result = new List<string>();
+        foreach (var ip in ips)
+            if (result.Count == 0 || result[^1] != ip) result.Add(ip);
         return result;
+    }
+
+    void ShowData(Dictionary<string, string> data)
+    {
+        foreach (var field in Fields)
+            values[field].Text = data.TryGetValue(field, out var v) ? v : "N/A";
+    }
+
+    void ShowIpOnly(string ip)
+    {
+        foreach (var field in Fields)
+            values[field].Text = field == "ip" ? ip : "N/A";
+    }
+
+    void SetInfo(string text, Color color)
+    {
+        status.ForeColor = color;
+        status.Text = text;
+    }
+
+    void SetState(IpState state, string text, Color color)
+    {
+        ipState = state;
+        stateLabel.ForeColor = color;
+        stateLabel.Text = text;
+
+        string word = state switch
+        {
+            IpState.Stable => "стабилен",
+            IpState.Unstable => "нестабилен",
+            _ => "проверка"
+        };
+        string tip = $"IP Info: {lastIp ?? "-"} ({word})";
+        tray.Text = tip.Length <= 63 ? tip : tip[..63];        // у подсказки значка лимит 63 символа
     }
 }
