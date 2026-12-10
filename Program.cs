@@ -14,7 +14,8 @@ static class Program
     }
 }
 
-enum IpState { Unknown, Stable, Unstable }
+// Checking - идёт проверка, Unknown - определить не удалось
+enum IpState { Checking, Unknown, Stable, Unstable }
 
 // Что запустило серию проверок
 enum SeriesTrigger { Startup, NetworkChange, AddressChange }
@@ -32,6 +33,10 @@ class MainForm : Form
     const int SeriesChecks = 3;                                   // всего проверок в серии
     static readonly TimeSpan SeriesDelay = TimeSpan.FromSeconds(5);   // пауза перед 2-й и 3-й
     static readonly TimeSpan CheckInterval = TimeSpan.FromMinutes(1); // периодическая проверка
+    // VPN шлёт события смены сети несколько секунд подряд - ждём, пока они утихнут
+    static readonly TimeSpan NetworkSettleDelay = TimeSpan.FromSeconds(3);
+    // Первое уведомление («подключение изменилось») не чаще одного раза за это время
+    static readonly TimeSpan FirstNoticeCooldown = TimeSpan.FromSeconds(20);
 
     static readonly string[] Fields = { "ip", "hostname", "city", "region", "country", "org" };
 
@@ -42,13 +47,14 @@ class MainForm : Form
     readonly NotifyIcon tray = new();
     readonly System.Windows.Forms.Timer minuteTimer = new();
 
-    IpState ipState = IpState.Unknown;
+    IpState ipState = IpState.Checking;
     string? lastIp;
     string? lastCountry;
     string lastError = "";
     bool exiting;
     CancellationTokenSource? cts;
     int networkChangeId;
+    DateTime lastFirstNotice = DateTime.MinValue;
 
     public MainForm()
     {
@@ -208,7 +214,7 @@ class MainForm : Form
 
     void OnNetworkChanged(object? sender, EventArgs e)
     {
-        // Событие приходит из фонового потока и часто повторяется пачкой
+        // Событие приходит из фонового потока и повторяется пачкой (особенно при включении/выключении VPN)
         if (exiting || !IsHandleCreated || IsDisposed) return;
         try
         {
@@ -216,8 +222,13 @@ class MainForm : Form
             {
                 try
                 {
+                    // Сеть меняется: остановить минутный опрос и отменить текущую проверку,
+                    // чтобы они не мешали и не давали лишних уведомлений
+                    minuteTimer.Stop();
+                    cts?.Cancel();
+
                     int id = ++networkChangeId;
-                    await Task.Delay(1000);                 // дождаться окончания «пачки» событий
+                    await Task.Delay(NetworkSettleDelay);   // дождаться, пока события утихнут
                     if (id != networkChangeId || exiting || IsDisposed) return;
 
                     await RunSeriesAsync(SeriesTrigger.NetworkChange);
@@ -256,11 +267,17 @@ class MainForm : Form
         var token = StartOperation();
         refreshButton.Enabled = false;
 
+        if (trigger != SeriesTrigger.Startup)
+        {
+            // Данные прежнего подключения больше не актуальны
+            lastIp = null;
+            lastCountry = null;
+        }
         if (trigger == SeriesTrigger.NetworkChange)
         {
-            foreach (var label in values.Values) label.Text = "...";   // не показывать данные старого подключения
-            SetState(IpState.Unknown, "Проверка стабильности IP...", Color.Gray);
+            foreach (var label in values.Values) label.Text = "...";
         }
+        SetState(IpState.Checking, "Проверка стабильности IP...", Color.Gray);
 
         // --- 1-й запрос: ipinfo.io ---
         SetInfo("Запрос данных...", Color.Gray);
@@ -268,7 +285,7 @@ class MainForm : Form
         if (token.IsCancellationRequested) return;
 
         string? firstIp = details?["ip"];
-        if (details == null)                                   // ipinfo недоступен (лимит и т.п.) - хотя бы IP
+        if (details == null)                                   // ipinfo недоступен (сеть ещё не готова, лимит) - хотя бы IP
         {
             firstIp = await RetryAsync<string>(GetIpAsync, token, 2);
             if (token.IsCancellationRequested) return;
@@ -283,17 +300,28 @@ class MainForm : Form
             return;
         }
 
-        if (details != null) ShowData(details); else ShowIpOnly(firstIp);
-        string country = details?["country"] ?? "N/A";
-        lastCountry = country;
-        lastIp = firstIp;
-
-        if (trigger != SeriesTrigger.Startup)
+        if (details != null)
         {
+            ShowData(details);
+            lastCountry = details["country"];
+        }
+        else
+        {
+            ShowIpOnly(firstIp);
+        }
+        lastIp = firstIp;
+        UpdateTray();
+
+        // Первое уведомление - не чаще одного раза за FirstNoticeCooldown,
+        // иначе серия событий VPN даёт несколько одинаковых сообщений
+        if (trigger != SeriesTrigger.Startup && DateTime.UtcNow - lastFirstNotice > FirstNoticeCooldown)
+        {
+            lastFirstNotice = DateTime.UtcNow;
             string header = trigger == SeriesTrigger.NetworkChange
                 ? "Сетевое подключение изменилось"
                 : "IP-адрес изменился";
-            Notify($"{header}\n{DescribeNetwork()}\nIP: {firstIp}\nСтрана: {country}", ToolTipIcon.Info);
+            string countryNow = lastCountry ?? "определяется...";
+            Notify($"{header}\n{DescribeNetwork()}\nIP: {firstIp}\nСтрана: {countryNow}", ToolTipIcon.Info);
         }
 
         // --- 2-й и 3-й запросы: api.ipify.org через 5 секунд ---
@@ -304,10 +332,24 @@ class MainForm : Form
             try { await Task.Delay(SeriesDelay, token); }
             catch (OperationCanceledException) { return; }       // запущена более новая операция
 
-            try { ips.Add(await GetIpAsync(token)); }
-            catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
-            catch (Exception) { }                                // нет ответа - просто не считаем
+            string? ip = await RetryAsync<string>(GetIpAsync, token, 2);   // 2 попытки: сеть может быть ещё не готова
+            if (token.IsCancellationRequested) return;
+            if (ip != null) ips.Add(ip);
         }
+
+        // --- страна не определилась с первого раза: повторить запрос к ipinfo ---
+        if (details == null)
+        {
+            SetInfo("Запрос страны...", Color.Gray);
+            details = await RetryAsync<Dictionary<string, string>>(GetDetailsAsync, token, 2);
+            if (token.IsCancellationRequested) return;
+            if (details != null)
+            {
+                ShowData(details);
+                lastCountry = details["country"];
+            }
+        }
+        string country = lastCountry ?? "N/A";
 
         // --- сверка адресов ---
         string current = ips[^1];
@@ -408,6 +450,7 @@ class MainForm : Form
         }
         else
         {
+            lastCountry = null;
             ShowIpOnly(ip);
         }
         EvaluateIp(ip);
@@ -425,7 +468,7 @@ class MainForm : Form
 
         if (oldIp == null)
         {
-            SetState(IpState.Unknown, $"IP: {ip}\nстабильность проверяется", Color.Gray);
+            SetState(IpState.Checking, $"IP: {ip}\nстабильность проверяется", Color.Gray);
         }
         else if (ip == oldIp)
         {
@@ -557,16 +600,30 @@ class MainForm : Form
         ipState = state;
         stateLabel.ForeColor = color;
         stateLabel.Text = text;
+        UpdateTray();
+    }
 
-        string word = state switch
+    // Подсказка у значка: IP, страна, (статус)
+    void UpdateTray()
+    {
+        string word = ipState switch
         {
             IpState.Stable => "стабилен",
             IpState.Unstable => "нестабилен",
+            IpState.Unknown => "не определён",
             _ => "проверка"
         };
-        // Подсказка у значка: IP, страна, (статус)
-        string country = string.IsNullOrEmpty(lastCountry) ? "" : " " + lastCountry;
-        string tip = $"IP Info: {lastIp ?? "-"}{country} ({word})";
+
+        string tip;
+        if (lastIp == null)
+        {
+            tip = $"IP Info: {word}";
+        }
+        else
+        {
+            string country = string.IsNullOrEmpty(lastCountry) ? "" : " " + lastCountry;
+            tip = $"IP Info: {lastIp}{country} ({word})";
+        }
         tray.Text = tip.Length <= 63 ? tip : tip[..63];        // у подсказки значка лимит 63 символа
     }
 }
