@@ -1,16 +1,32 @@
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 
 namespace IpInfo;
 
 static class Program
 {
+    [DllImport("user32.dll")]
+    static extern bool AllowSetForegroundWindow(int processId);
+
     [STAThread]
     static void Main()
     {
+        // Одна копия на пользователя: Mutex определяет, что программа уже запущена,
+        // событие передаёт уже работающей копии просьбу показать окно.
+        using var mutex = new Mutex(true, @"Local\IpInfo.SingleInstance", out bool createdNew);
+        var showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\IpInfo.ShowWindow");
+
+        if (!createdNew)
+        {
+            AllowSetForegroundWindow(-1);      // разрешить первой копии выйти на передний план (ASFW_ANY)
+            showEvent.Set();
+            return;
+        }
+
         ApplicationConfiguration.Initialize();
-        Application.Run(new MainForm());
+        Application.Run(new MainForm(showEvent));
     }
 }
 
@@ -51,12 +67,12 @@ class MainForm : Form
     string? lastIp;
     string? lastCountry;
     string lastError = "";
-    bool exiting;
+    volatile bool exiting;
     CancellationTokenSource? cts;
     int networkChangeId;
     DateTime lastFirstNotice = DateTime.MinValue;
 
-    public MainForm()
+    public MainForm(EventWaitHandle showEvent)
     {
         Text = "IP Info";
         var appIcon = Icon.ExtractAssociatedIcon(Environment.ProcessPath!);
@@ -173,6 +189,23 @@ class MainForm : Form
         // ----- запуск и реакция на смену сети -----
         Shown += async (_, _) => await RunSeriesAsync(SeriesTrigger.Startup);
         NetworkChange.NetworkAddressChanged += OnNetworkChanged;
+
+        // ----- попытка запуска второй копии: показать окно этой копии -----
+        var showListener = new Thread(() =>
+        {
+            while (true)
+            {
+                showEvent.WaitOne();
+                if (exiting) break;
+                try
+                {
+                    if (IsHandleCreated && !IsDisposed) BeginInvoke(new Action(ShowWindow));
+                }
+                catch (InvalidOperationException) { }       // форма закрывается
+            }
+        })
+        { IsBackground = true, Name = "ShowWindowListener" };
+        showListener.Start();
     }
 
     // ---------- окно и выход ----------
@@ -181,6 +214,9 @@ class MainForm : Form
     {
         Show();
         if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+        // Windows иногда не отдаёт фокус окну из фона - кратковременный TopMost выводит его поверх остальных
+        TopMost = true;
+        TopMost = false;
         Activate();
     }
 
